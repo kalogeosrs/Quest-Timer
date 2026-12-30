@@ -40,4 +40,12 @@ public interface QuestTimerConfig extends Config
     {
         return new Color(0, 110, 40);
     }
+
+    @ConfigItem(keyName = "shareTimes", name = "Community stats",
+        description = "Send your unpaused quest times and see averages and ranks", position = 5,
+        warning = "This feature submits your IP address to a 3rd-party server not controlled or verified by RuneLite developers")
+    default boolean shareTimes()
+    {
+        return false;
+    }
 }

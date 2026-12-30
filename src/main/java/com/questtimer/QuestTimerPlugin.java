@@ -7,6 +7,8 @@ import java.util.Collections;
 import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
 import javax.inject.Inject;
 import javax.swing.SwingUtilities;
 import lombok.extern.slf4j.Slf4j;
@@ -25,6 +27,7 @@ import net.runelite.client.chat.QueuedMessage;
 import net.runelite.client.config.ConfigManager;
 import net.runelite.client.ui.overlay.infobox.InfoBoxManager;
 import net.runelite.client.eventbus.Subscribe;
+import net.runelite.client.events.ConfigChanged;
 import net.runelite.client.plugins.Plugin;
 import net.runelite.client.plugins.PluginDescriptor;
 import net.runelite.client.ui.ClientToolbar;
@@ -48,6 +51,12 @@ public class QuestTimerPlugin extends Plugin
     private static final int LOGIN_WAIT_TICKS = 5;
     private static final int SCAN_EVERY_TICKS = 2;
 
+    // Times from these world types aren't comparable with normal ones
+    private static final Set<String> UNRANKED_WORLDS =
+        Set.of("SEASONAL", "DEADMAN", "QUEST_SPEEDRUNNING", "TOURNAMENT_WORLD", "BETA_WORLD");
+
+    @Inject private CommunityClient community;
+    private volatile Map<String, CommunityClient.Stats> communityStats = Collections.emptyMap();
     @Inject private Client client;
     @Inject private ConfigManager configManager;
     @Inject private ClientToolbar clientToolbar;
@@ -191,6 +200,21 @@ public class QuestTimerPlugin extends Plugin
             updateActiveQuest();
             refreshPanel();
         }
+        if (firstScan)
+        {
+            fetchStats(null, 0L);
+            promptSharing();
+        }
+    }
+
+    // Mentioned in chat once, ever
+    private void promptSharing()
+    {
+        if (!config.shareTimes() && configManager.getConfiguration(CONFIG_GROUP, "sharePrompted") == null)
+        {
+            sendMessage("Quest Timer: open the side panel to turn on community averages and ranks.");
+            configManager.setConfiguration(CONFIG_GROUP, "sharePrompted", true);
+        }
     }
 
     private static class Progress
@@ -198,6 +222,7 @@ public class QuestTimerPlugin extends Plugin
         long elapsed;
         long lastSeen;
         boolean paused;
+        boolean everPaused; // paused runs are never shared
         long updated; // when started or resumed, used to pick which timer to show
     }
 
@@ -230,7 +255,16 @@ public class QuestTimerPlugin extends Plugin
     {
         synchronized (timers)
         {
-            timers.values().forEach(timer -> timer.paused = true);
+            timers.forEach((quest, timer) ->
+            {
+                // Say so the first time, including when switching quests pauses one
+                if (!timer.paused && !timer.everPaused && config.shareTimes())
+                {
+                    sendMessage("Quest Timer: " + quest.getName() + " was paused, so this run is now unranked.");
+                }
+                timer.paused = true;
+                timer.everPaused = true;
+            });
         }
     }
 
@@ -268,22 +302,97 @@ public class QuestTimerPlugin extends Plugin
         configManager.setRSProfileConfiguration(CONFIG_GROUP, TIME_KEY_PREFIX + quest.name(), Long.toString(elapsed));
         if (config.chatMessage())
         {
-            // No community server yet, so there is no average to compare with
-            sendFinishMessage(quest, elapsed, null);
+            sendMessage("Quest Timer: " + quest.getName() + " finished in "
+                + QuestTimerOverlay.formatDuration(elapsed) + ".");
+        }
+        share(quest, elapsed);
+    }
+
+    private void share(Quest quest, long elapsed)
+    {
+        Progress timer = timers.get(quest);
+        boolean unranked = client.getWorldType().stream().anyMatch(type -> UNRANKED_WORLDS.contains(type.name()));
+        if (!config.shareTimes() || timer == null || timer.everPaused || unranked)
+        {
+            return;
+        }
+        String player = shareId();
+        if (player != null)
+        {
+            community.submit(quest.name(), player, elapsed / 1000L, () -> fetchStats(quest, elapsed));
         }
     }
 
-    // Shown only in your own chatbox
-    private void sendFinishMessage(Quest quest, long elapsed, Long average)
+    // A random ID per character so repeats don't count. It contains nothing about you.
+    private String shareId()
     {
-        String text = "Quest Timer: " + quest.getName() + " finished in "
-            + QuestTimerOverlay.formatDuration(elapsed) + ".";
-        if (average != null)
+        if (configManager.getRSProfileKey() == null)
         {
-            text += " Average: " + QuestTimerOverlay.formatDuration(average) + ". You were "
-                + QuestTimerOverlay.formatDuration(Math.abs(average - elapsed))
-                + (elapsed <= average ? " faster!" : " slower.");
+            return null;
         }
+        String id = configManager.getRSProfileConfiguration(CONFIG_GROUP, "shareId");
+        if (id == null)
+        {
+            id = UUID.randomUUID().toString();
+            configManager.setRSProfileConfiguration(CONFIG_GROUP, "shareId", id);
+        }
+        return id;
+    }
+
+    private void fetchStats(Quest finished, long elapsed)
+    {
+        if (!config.shareTimes())
+        {
+            communityStats = Collections.emptyMap();
+            refreshPanel();
+            return;
+        }
+        community.fetch(shareId(), stats ->
+        {
+            communityStats = stats;
+            refreshPanel();
+            if (finished != null && config.chatMessage())
+            {
+                sendComparison(elapsed, stats.get(finished.name()));
+            }
+        });
+    }
+
+    @Subscribe
+    public void onConfigChanged(ConfigChanged event)
+    {
+        if (CONFIG_GROUP.equals(event.getGroup()) && "shareTimes".equals(event.getKey()))
+        {
+            fetchStats(null, 0L);
+        }
+    }
+
+    CommunityClient.Stats getStats(Quest quest)
+    {
+        return communityStats.get(quest.name());
+    }
+
+    private void sendComparison(long elapsed, CommunityClient.Stats stats)
+    {
+        if (stats == null)
+        {
+            return;
+        }
+        long average = stats.average * 1000L;
+        String text = "Quest Timer: average " + QuestTimerOverlay.formatDuration(average) + ", you were "
+            + QuestTimerOverlay.formatDuration(Math.abs(average - elapsed))
+            + (elapsed <= average ? " faster!" : " slower.");
+        if (stats.top != null)
+        {
+            text += " #" + stats.position + " of " + stats.count
+                + (stats.rank == null ? "" : " (" + stats.rank + ")");
+        }
+        sendMessage(text);
+    }
+
+    // Shown only in your own chatbox
+    private void sendMessage(String text)
+    {
         chatMessageManager.queue(QueuedMessage.builder()
             .type(ChatMessageType.CONSOLE)
             .runeLiteFormattedMessage(new ChatMessageBuilder().append(config.chatColor(), text).build())
@@ -303,7 +412,7 @@ public class QuestTimerPlugin extends Plugin
         {
             timers.forEach((quest, t) -> configManager.setRSProfileConfiguration(CONFIG_GROUP,
                 PROGRESS_KEY_PREFIX + quest.name(),
-                t.elapsed + "," + t.lastSeen + "," + t.paused + "," + t.updated));
+                t.elapsed + "," + t.lastSeen + "," + t.paused + "," + t.updated + "," + t.everPaused));
         }
     }
 
@@ -360,6 +469,8 @@ public class QuestTimerPlugin extends Plugin
             timer.lastSeen = Long.parseLong(parts[1]);
             timer.paused = Boolean.parseBoolean(parts[2]);
             timer.updated = Long.parseLong(parts[3]);
+            // Older saves didn't track this, so don't share them
+            timer.everPaused = parts.length < 5 || Boolean.parseBoolean(parts[4]);
             timers.put(quest, timer);
         }
         catch (RuntimeException ex)
@@ -409,6 +520,12 @@ public class QuestTimerPlugin extends Plugin
         long last = previousTick;
         boolean counting = !timer.paused && last != 0;
         return timer.elapsed + (counting ? Math.max(0L, System.currentTimeMillis() - last) : 0L);
+    }
+
+    boolean isUnranked(Quest quest)
+    {
+        Progress timer = timers.get(quest);
+        return timer != null && timer.everPaused;
     }
 
     boolean isPaused(Quest quest)
